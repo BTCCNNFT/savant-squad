@@ -102,11 +102,48 @@ Each finding ships with a unified-diff patch in the report. (The mock run
 in `examples/mock-run/` finds the same 4 seeded bugs with canned outputs,
 clearly labelled MOCK — the live run above is the real Savant result.)
 
+## Large-repo runs: the long-context proof
+
+The demo-shop live run proves the pipeline end to end, but its prompt is
+only ~7k tokens — it does not prove the 4M-context story. So the squad
+was run against real public repos, the **whole repo in one context per
+call** (no chunking, no retrieval):
+
+- **Flask** (pallets/flask, BSD-3-Clause) — 211 files, 1,172,622 chars,
+  ~293k estimated tokens, entire repo packed. Architect stage, live Savant
+  call: **291,340 prompt tokens** + 14,485 completion; produced a real
+  system map (12 modules, 10 entry points; load-bearing files
+  `src/flask/app.py`, `ctx.py`, `sansio/app.py`, `sessions.py`,
+  `globals.py`). Checkpoint: `examples/large-repo-run/stage-architect.json`.
+- **httpx** (encode/httpx, BSD) — 103 files, ~194k estimated tokens,
+  entire repo packed. Architect stage, live: **197,742 prompt tokens** +
+  11,454 completion (9 modules, 13 entry points).
+  Checkpoint: `examples/large-repo-run-httpx/stage-architect.json`.
+- A 48-file / ~100k-token slice of httpx was also run: Architect live
+  98,605 prompt tokens. Checkpoint:
+  `examples/large-repo-run-httpx-100k/stage-architect.json`.
+
+**Honest limit — the Hunter stage on a large repo is currently blocked,
+and this is stated here rather than hidden.** Across 20+ attempts
+(Flask, httpx full, httpx 100k slice) the Hunter call never returned
+findings. A timed probe of one Hunter call (httpx 100k slice) shows why:
+the model streams ~3,400 `reasoning` deltas for ~114 seconds and then
+ends the stream with **zero content tokens** — it reasons and never
+answers. Long streamed calls on this network path also break at random
+(mid-stream cut, truncated SSE event, proxy refusing the tunnel), so the
+client now retries those (5 attempts, longer backoff) and checkpoints
+each finished stage (`--resume`) instead of redoing a ~10-minute call.
+The full-pipeline evidence therefore remains the demo-shop live run
+(7 findings); the large-repo evidence above is Architect-only, and the
+Hunter-on-large-repo gap is open work, not a claimed result.
+
 ## Why this wins on the judging criteria
 
 - **Use of long context** — the product *is* the long context: whole-repo
   packing, three agents sharing it, cross-file contradictions as the
   primary output. On a 128k model this tool cannot exist in this form.
+  Proven on real repos: 291k prompt tokens in one call on Flask, 198k on
+  httpx — see the large-repo runs above.
 - **Technical execution** — single file, stdlib only, runs anywhere;
   token usage and raw stage outputs are saved for audit.
 - **Usefulness** — every team with a repo has cross-file bugs; this finds
@@ -120,6 +157,9 @@ clearly labelled MOCK — the live run above is the real Savant result.)
 - `demo-shop/` — seeded buggy sample app for the demo
 - `examples/mock-run/` — offline mock report (labelled MOCK)
 - `examples/live-run/` — report from a real Savant run on `demo-shop`
+- `examples/large-repo-run/` — Flask Architect checkpoint (291,340 prompt tokens)
+- `examples/large-repo-run-httpx/` — httpx Architect checkpoint (197,742 prompt tokens)
+- `examples/large-repo-run-httpx-100k/` — httpx 100k-token slice Architect checkpoint
 
 ## Contest entry
 

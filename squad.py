@@ -33,6 +33,7 @@ Model: subq-savant-1.4 via the OpenAI-compatible API at api.subq.ai/v1.
 """
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -239,7 +240,12 @@ class SavantClient:
         self.model = model
         self.max_output_tokens = max_output_tokens
 
-    def chat(self, messages, retries=3):
+    def chat(self, messages, retries=5):
+        # 5 attempts, not 3: a ~300k-token prompt takes 6-10 min per call
+        # and the egress proxy drops long connections at random (connect
+        # refused, mid-stream cut, truncated SSE event, empty reply).
+        # Each attempt re-sends the whole prompt; the cost is wall time
+        # only (free window), so more attempts beats giving up early.
         body = json.dumps({
             "model": self.model,
             "messages": messages,
@@ -285,6 +291,15 @@ class SavantClient:
                         if delta.get("content"):
                             parts.append(delta["content"])
                 content = "".join(parts)
+                if not content.strip():
+                    # A long streamed reply can end with no content deltas
+                    # at all (empty completion). Treat as a failed call and
+                    # retry; a genuinely empty model reply fails loudly in
+                    # extract_json after the last attempt.
+                    last_err = RuntimeError("empty reply from model")
+                    if attempt < retries - 1:
+                        time.sleep(2 ** attempt * 15)
+                        continue
                 return content, {
                     "prompt_tokens": usage.get("prompt_tokens"),
                     "completion_tokens": usage.get("completion_tokens"),
@@ -294,14 +309,20 @@ class SavantClient:
                 detail = exc.read().decode("utf-8", errors="replace")[:500]
                 last_err = RuntimeError(f"API HTTP {exc.code}: {detail}")
                 if exc.code in (429, 500, 502, 503) and attempt < retries - 1:
-                    time.sleep(2 ** attempt * 5)
+                    time.sleep(2 ** attempt * 15)
                     continue
                 raise last_err
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
-                # RemoteDisconnected lands here (ConnectionResetError).
+            except (urllib.error.URLError, TimeoutError, ConnectionError,
+                    http.client.HTTPException, json.JSONDecodeError) as exc:
+                # http.client.IncompleteRead lands here: on a long streamed
+                # reply (large-repo run, ~5 min in) an intermediary can cut
+                # the connection mid-chunk. A cut can also surface as a
+                # truncated SSE event (JSONDecodeError: Unterminated string)
+                # when a data: line arrives half-written. Retry the whole
+                # call -- the prompt is re-sent, the completion regenerated.
                 last_err = RuntimeError(f"network error: {exc}")
                 if attempt < retries - 1:
-                    time.sleep(2 ** attempt * 5)
+                    time.sleep(2 ** attempt * 15)
                     continue
                 raise last_err
         raise last_err
@@ -413,10 +434,18 @@ MOCK_FIXER = {
 }
 
 
-def run_pipeline(packed, pack_stats, client=None, mock=False):
+def run_pipeline(packed, pack_stats, client=None, mock=False, outdir=None,
+                 resume=False):
     """Run Architect -> Hunter -> Fixer over the packed repo.
 
     Returns the report dict. In mock mode no API call is made.
+    When outdir is given, each stage's raw output is checkpointed to
+    stage-<name>.json as it completes; with resume=True an existing
+    checkpoint is loaded instead of re-calling the API, so a run killed
+    by a transport failure mid-pipeline (long streamed replies on a
+    large repo) can continue from the last finished stage instead of
+    redoing a ~10-minute call. Each stage's usage is recorded per
+    stage, so resumed reports carry the same real numbers.
     """
     stages = {}
     if mock:
@@ -424,12 +453,25 @@ def run_pipeline(packed, pack_stats, client=None, mock=False):
         stages["hunter"] = {"output": MOCK_HUNTER, "usage": None, "mock": True}
         stages["fixer"] = {"output": MOCK_FIXER, "usage": None, "mock": True}
     else:
+        def stage(name, messages):
+            path = os.path.join(outdir, f"stage-{name}.json") if outdir else None
+            if resume and path and os.path.exists(path):
+                with open(path) as fh:
+                    print(f"resuming stage {name} from checkpoint", file=sys.stderr)
+                    return json.load(fh)
+            raw, usage = client.chat(messages)
+            result = {"output": extract_json(raw), "usage": usage, "raw": raw}
+            if path:
+                os.makedirs(outdir, exist_ok=True)
+                with open(path, "w") as fh:
+                    json.dump(result, fh, ensure_ascii=False)
+            return result
+
         messages = [
             {"role": "system", "content": "You are a code-review agent. Reply with JSON only."},
             {"role": "user", "content": ARCHITECT_PROMPT + "\n\nCODEBASE:\n" + packed},
         ]
-        raw, usage = client.chat(messages)
-        stages["architect"] = {"output": extract_json(raw), "usage": usage, "raw": raw}
+        stages["architect"] = stage("architect", messages)
 
         arch_json = json.dumps(stages["architect"]["output"], indent=2)
         messages = [
@@ -438,8 +480,7 @@ def run_pipeline(packed, pack_stats, client=None, mock=False):
              + "\n\nARCHITECT MAP:\n" + arch_json
              + "\n\nCODEBASE:\n" + packed},
         ]
-        raw, usage = client.chat(messages)
-        stages["hunter"] = {"output": extract_json(raw), "usage": usage, "raw": raw}
+        stages["hunter"] = stage("hunter", messages)
 
         hunter_json = json.dumps(stages["hunter"]["output"], indent=2)
         top = [f for f in stages["hunter"]["output"].get("findings", [])
@@ -450,8 +491,7 @@ def run_pipeline(packed, pack_stats, client=None, mock=False):
              + "\n\nFINDINGS TO FIX:\n" + json.dumps(top, indent=2)
              + "\n\nCODEBASE:\n" + packed},
         ]
-        raw, usage = client.chat(messages)
-        stages["fixer"] = {"output": extract_json(raw), "usage": usage, "raw": raw}
+        stages["fixer"] = stage("fixer", messages)
 
     findings = stages["hunter"]["output"].get("findings", [])
     total_prompt = sum(
@@ -551,7 +591,8 @@ def cmd_analyze(args):
                   file=sys.stderr)
             sys.exit(2)
         client = SavantClient(api_key, model=args.model)
-        report = run_pipeline(packed, stats, client=client)
+        report = run_pipeline(packed, stats, client=client,
+                              outdir=args.out, resume=args.resume)
     outdir = args.out
     os.makedirs(outdir, exist_ok=True)
     with open(os.path.join(outdir, "report.json"), "w") as fh:
@@ -582,6 +623,9 @@ def main():
     p_an.add_argument("--out", default="./squad-report")
     p_an.add_argument("--model", default=MODEL)
     p_an.add_argument("--max-chars", type=int, default=DEFAULT_MAX_TOTAL_CHARS)
+    p_an.add_argument("--resume", action="store_true",
+                      help="reuse stage-<name>.json checkpoints in --out "
+                           "instead of re-calling the API for finished stages")
     p_an.add_argument("--mock", action="store_true",
                       help="offline test with canned outputs (labelled MOCK)")
     p_an.set_defaults(fn=cmd_analyze)
