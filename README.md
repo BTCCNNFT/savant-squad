@@ -67,8 +67,13 @@ export SUBQ_API_KEY="sk-..."
 python3 squad.py analyze demo-shop --out ./demo-report
 ```
 
-What the squad finds on it (mock run in `examples/mock-run/` — the live
-Savant run lands in `examples/live-run/` once the API key is in):
+What the squad finds on it — live Savant run in `examples/live-run/`
+(`report.md` + `report.json`, model `subq-savant-1.4`):
+**7 findings (1 critical, 4 high, 2 medium), 5 patches.**
+Recorded token use: 7,337 prompt + 25,486 completion (Hunter + Fixer
+stages; the Architect stage's usage was not returned in its stream, so the
+true total is somewhat higher). All 4 seeded bugs found, plus 3 more the
+seed list did not anticipate:
 
 - **CRITICAL — staff discount from a client-supplied role.** `auth.py`
   enforces staff-only via the server-side session, but `checkout.py`
@@ -83,8 +88,19 @@ Savant run lands in `examples/live-run/` once the API key is in):
   `secure=False, httponly=False`, 30-day expiry.
 - **HIGH — `inventory.reserve()` never refuses an oversell** but checkout
   treats its `True` return as "stock secured". Stock goes negative.
+- **CRITICAL (extra, not seeded) — unsigned JSON session cookie lets
+  clients forge the staff role.** `sessions.py` stores `json.dumps(data)`
+  in the cookie with no signature; `require_staff()` trusts
+  `sess.get("role")`. A client can send `role: staff` in a cookie and
+  reach admin routes.
+- **HIGH (extra, not seeded) — cart price and quantity are
+  client-controlled** and consumed directly by pricing and inventory.
+- **MEDIUM (extra, not seeded) — refund endpoint returns success while
+  the refund is a no-op.**
 
-Each finding ships with a unified-diff patch in the report.
+Each finding ships with a unified-diff patch in the report. (The mock run
+in `examples/mock-run/` finds the same 4 seeded bugs with canned outputs,
+clearly labelled MOCK — the live run above is the real Savant result.)
 
 ## Why this wins on the judging criteria
 

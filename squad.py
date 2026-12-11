@@ -244,6 +244,13 @@ class SavantClient:
             "model": self.model,
             "messages": messages,
             "max_tokens": self.max_output_tokens,
+            # Streamed, not buffered: Savant reasons before emitting tokens,
+            # and a non-streaming call that produces nothing for ~30 s gets
+            # its connection cut by intermediaries (verified: a 1200-token
+            # reply works, a 3000-token one dies with RemoteDisconnected).
+            # Streaming keeps chunks flowing so the connection stays alive;
+            # the content is identical.
+            "stream": True,
             # Savant always reasons and always samples at temperature 1;
             # temperature is deliberately not sent.
         }).encode("utf-8")
@@ -258,10 +265,26 @@ class SavantClient:
         last_err = None
         for attempt in range(retries):
             try:
+                parts = []
+                usage = {}
                 with urllib.request.urlopen(req, timeout=600) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                content = payload["choices"][0]["message"]["content"]
-                usage = payload.get("usage", {})
+                    for raw in resp:
+                        line = raw.decode("utf-8", "replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        payload = line[5:].strip()
+                        if payload == "[DONE]":
+                            break
+                        event = json.loads(payload)
+                        if event.get("usage"):
+                            usage = event["usage"]
+                        choices = event.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        if delta.get("content"):
+                            parts.append(delta["content"])
+                content = "".join(parts)
                 return content, {
                     "prompt_tokens": usage.get("prompt_tokens"),
                     "completion_tokens": usage.get("completion_tokens"),
@@ -274,7 +297,8 @@ class SavantClient:
                     time.sleep(2 ** attempt * 5)
                     continue
                 raise last_err
-            except (urllib.error.URLError, TimeoutError) as exc:
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+                # RemoteDisconnected lands here (ConnectionResetError).
                 last_err = RuntimeError(f"network error: {exc}")
                 if attempt < retries - 1:
                     time.sleep(2 ** attempt * 5)
