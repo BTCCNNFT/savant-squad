@@ -1,0 +1,224 @@
+{
+  "model": "subq-savant-1.4",
+  "mock": true,
+  "repo": "demo-shop",
+  "pack": {
+    "repo": "demo-shop",
+    "files_included": 9,
+    "files": [
+      "app.py",
+      "auth.py",
+      "checkout.py",
+      "config.py",
+      "db.py",
+      "inventory.py",
+      "orders.py",
+      "pricing.py",
+      "sessions.py"
+    ],
+    "files_skipped": [],
+    "chars": 7175,
+    "est_tokens": 1793
+  },
+  "stages": {
+    "architect": {
+      "output": {
+        "entry_points": [
+          "app.py:create_app -- builds the Flask app and registers blueprints",
+          "checkout.py:checkout -- POST /checkout, the money path",
+          "auth.py:login -- POST /login, issues the session cookie"
+        ],
+        "modules": [
+          {
+            "name": "auth",
+            "files": [
+              "auth.py",
+              "sessions.py"
+            ],
+            "responsibility": "login, role checks, session cookies"
+          },
+          {
+            "name": "money",
+            "files": [
+              "checkout.py",
+              "pricing.py",
+              "orders.py"
+            ],
+            "responsibility": "discounts, totals, charging, order records"
+          },
+          {
+            "name": "stock",
+            "files": [
+              "inventory.py"
+            ],
+            "responsibility": "stock reservation and decrement"
+          },
+          {
+            "name": "config",
+            "files": [
+              "config.py",
+              "db.py"
+            ],
+            "responsibility": "settings, persistence, password hashing"
+          }
+        ],
+        "data_flows": [
+          "login (auth.py) -> session cookie (sessions.py) -> require_staff (auth.py) guards admin routes",
+          "checkout (checkout.py) -> pricing.total (pricing.py) -> charge -> orders.record_order (orders.py)",
+          "checkout (checkout.py) -> inventory.reserve (inventory.py) -> stock decrement"
+        ],
+        "trust_boundaries": [
+          "client JSON body in checkout.py is untrusted input",
+          "session cookie in sessions.py is the only auth token after login"
+        ],
+        "load_bearing_files": [
+          "checkout.py",
+          "auth.py",
+          "pricing.py",
+          "inventory.py"
+        ],
+        "notes": [
+          "discount logic lives in checkout.py, not in pricing.py"
+        ]
+      },
+      "usage": null,
+      "mock": true
+    },
+    "hunter": {
+      "output": {
+        "findings": [
+          {
+            "title": "Staff discount applied from client-supplied role, bypassing require_staff",
+            "severity": "critical",
+            "files": [
+              "checkout.py",
+              "auth.py"
+            ],
+            "evidence": "auth.py require_staff() checks the server-side session role, but checkout.py apply_discount() reads payload.get('role') from the client JSON body and grants the 40% staff discount when it says 'staff'.",
+            "impact": "Any shopper can set role=staff in the checkout request and take 40% off every order.",
+            "confidence": "high"
+          },
+          {
+            "title": "Charged total and recorded total use different tax bases",
+            "severity": "high",
+            "files": [
+              "pricing.py",
+              "orders.py",
+              "checkout.py"
+            ],
+            "evidence": "pricing.total() computes tax on the pre-discount subtotal, checkout.py charges that total, but orders.record_order() recomputes the total inline with tax on the post-discount subtotal, so the ledger never matches the charge.",
+            "impact": "Every discounted order is recorded for less than was charged; refunds and accounting drift on every sale.",
+            "confidence": "high"
+          },
+          {
+            "title": "Session cookie ignores the Secure/HttpOnly policy in config.py",
+            "severity": "high",
+            "files": [
+              "sessions.py",
+              "config.py"
+            ],
+            "evidence": "config.py sets SESSION_COOKIE_SECURE=True and the module docstring requires Secure+HttpOnly, but sessions.create_session() sets the cookie with secure=False, httponly=False and a 30-day expiry.",
+            "impact": "Session cookies can be stolen over plain HTTP or via XSS, giving full account takeover.",
+            "confidence": "high"
+          },
+          {
+            "title": "inventory.reserve() never refuses an oversell, but checkout trusts its return",
+            "severity": "high",
+            "files": [
+              "inventory.py",
+              "checkout.py"
+            ],
+            "evidence": "inventory.reserve() decrements stock without checking qty <= stock and always returns True; checkout.py treats a True return as 'stock secured'.",
+            "impact": "Stock goes negative and orders are accepted for items that do not exist.",
+            "confidence": "high"
+          }
+        ]
+      },
+      "usage": null,
+      "mock": true
+    },
+    "fixer": {
+      "output": {
+        "patches": [
+          {
+            "finding": "Staff discount applied from client-supplied role, bypassing require_staff",
+            "diff": "--- a/checkout.py\n+++ b/checkout.py\n@@\n-def apply_discount(payload, subtotal):\n-    if payload.get('role') == 'staff':\n+def apply_discount(session, subtotal):\n+    if session.get('role') == 'staff':\n         return subtotal * 0.60\n     return subtotal",
+            "notes": "Discount now reads the server-side session role, never the client body."
+          },
+          {
+            "finding": "Charged total and recorded total use different tax bases",
+            "diff": "--- a/orders.py\n+++ b/orders.py\n@@\n-def record_order(cart, total):\n-    recorded = cart.discounted_subtotal * (1 + TAX_RATE)\n+    recorded = total  # single source of truth: the amount actually charged\n     db.save_order(cart, recorded)",
+            "notes": "The recorded amount is now the charged amount from pricing.total()."
+          },
+          {
+            "finding": "Session cookie ignores the Secure/HttpOnly policy in config.py",
+            "diff": "--- a/sessions.py\n+++ b/sessions.py\n@@\n-    resp.set_cookie('session', token, secure=False, httponly=False, max_age=30*86400)\n+    resp.set_cookie('session', token, secure=config.SESSION_COOKIE_SECURE,\n+                    httponly=True, max_age=config.SESSION_MAX_AGE)",
+            "notes": "Cookie flags now follow config.py instead of hardcoded insecure values."
+          },
+          {
+            "finding": "inventory.reserve() never refuses an oversell, but checkout trusts its return",
+            "diff": "--- a/inventory.py\n+++ b/inventory.py\n@@\n def reserve(sku, qty):\n+    if stock[sku] < qty:\n+        return False\n     stock[sku] -= qty\n     return True",
+            "notes": "Reserve now refuses when stock is insufficient, matching checkout's assumption."
+          }
+        ]
+      },
+      "usage": null,
+      "mock": true
+    }
+  },
+  "findings": [
+    {
+      "title": "Staff discount applied from client-supplied role, bypassing require_staff",
+      "severity": "critical",
+      "files": [
+        "checkout.py",
+        "auth.py"
+      ],
+      "evidence": "auth.py require_staff() checks the server-side session role, but checkout.py apply_discount() reads payload.get('role') from the client JSON body and grants the 40% staff discount when it says 'staff'.",
+      "impact": "Any shopper can set role=staff in the checkout request and take 40% off every order.",
+      "confidence": "high"
+    },
+    {
+      "title": "Charged total and recorded total use different tax bases",
+      "severity": "high",
+      "files": [
+        "pricing.py",
+        "orders.py",
+        "checkout.py"
+      ],
+      "evidence": "pricing.total() computes tax on the pre-discount subtotal, checkout.py charges that total, but orders.record_order() recomputes the total inline with tax on the post-discount subtotal, so the ledger never matches the charge.",
+      "impact": "Every discounted order is recorded for less than was charged; refunds and accounting drift on every sale.",
+      "confidence": "high"
+    },
+    {
+      "title": "Session cookie ignores the Secure/HttpOnly policy in config.py",
+      "severity": "high",
+      "files": [
+        "sessions.py",
+        "config.py"
+      ],
+      "evidence": "config.py sets SESSION_COOKIE_SECURE=True and the module docstring requires Secure+HttpOnly, but sessions.create_session() sets the cookie with secure=False, httponly=False and a 30-day expiry.",
+      "impact": "Session cookies can be stolen over plain HTTP or via XSS, giving full account takeover.",
+      "confidence": "high"
+    },
+    {
+      "title": "inventory.reserve() never refuses an oversell, but checkout trusts its return",
+      "severity": "high",
+      "files": [
+        "inventory.py",
+        "checkout.py"
+      ],
+      "evidence": "inventory.reserve() decrements stock without checking qty <= stock and always returns True; checkout.py treats a True return as 'stock secured'.",
+      "impact": "Stock goes negative and orders are accepted for items that do not exist.",
+      "confidence": "high"
+    }
+  ],
+  "summary": {
+    "findings_total": 4,
+    "critical": 1,
+    "high": 3,
+    "patches": 4,
+    "prompt_tokens_total": null,
+    "completion_tokens_total": null
+  }
+}
